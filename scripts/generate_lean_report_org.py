@@ -39,6 +39,12 @@ p.add_argument("--mane", default=None,
                     "the NCBI MANE summary. Off-panel variants never reach VEP, so Exomiser's "
                     "Ensembl accession is all we have for them; interpretation is done against "
                     "RefSeq.")
+p.add_argument("--gene-hgnc", default=None,
+               help="TSV mapping gene SYMBOL to HGNC ID (symbol<tab>hgnc_id, with header), "
+                    "from the NCBI MANE summary. Adds an HGNC_ID column beside Gene on every "
+                    "sheet that names genes. One shared source so a gene shows the same ID on "
+                    "every sheet, including coverage sheets where the gene has no variant and "
+                    "VEP therefore never ran on it. Omitted or unreadable: HGNC_ID is blank.")
 p.add_argument("--sites-vcf", default=None,
                help="StrandBiasPileup's <sample>_sb_sites.vcf.gz -- the unfiltered consensus "
                     "subset to panel + Exomiser positions. The only source of FORMAT/AD for "
@@ -1241,6 +1247,51 @@ def exomiser_view(df):
 # -------------------------
 # Build tabs
 # -------------------------
+
+# ---------------------------------------------------------------------------
+# HGNC IDs
+#
+# One shared symbol -> HGNC map for every sheet, rather than VEP's per-variant
+# HGNC_ID CSQ field. VEP's value is correct and agrees with this map (checked:
+# 130/130 distinct SYMBOL/HGNC pairs in a real run), but it only exists where a
+# variant was annotated. The coverage and per-gene rollup sheets list every
+# panel gene, including genes with no variant, so VEP alone would leave those
+# rows blank and the same gene could carry an ID on one sheet and not another.
+# ---------------------------------------------------------------------------
+def load_gene_hgnc(path):
+    """symbol -> 'HGNC:nnnn'. Returns {} when the file is missing or unusable."""
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return {}
+    try:
+        d = pd.read_csv(path, sep="\t", dtype=str)
+    except Exception:
+        return {}
+    if d.shape[1] < 2:
+        return {}
+    sym, hid = d.columns[0], d.columns[1]
+    d = d[[sym, hid]].dropna()
+    return dict(zip(d[sym].astype(str).str.strip(), d[hid].astype(str).str.strip()))
+
+
+GENE_HGNC = load_gene_hgnc(args.gene_hgnc)
+
+
+def with_hgnc(df, gene_col="Gene"):
+    """Insert an HGNC_ID column immediately after `gene_col`.
+
+    Applied to the frame that is about to be written, after column selection,
+    so the sheet column lists stay unchanged. A no-op when the frame has no
+    gene column, so it is safe on every sheet. Unmapped symbols get "" rather
+    than NaN, which keeps the cell empty instead of showing 'nan'.
+    """
+    if df is None or gene_col not in getattr(df, "columns", []):
+        return df
+    out = df.copy()
+    ids = out[gene_col].astype(str).str.strip().map(GENE_HGNC)
+    out.insert(out.columns.get_loc(gene_col) + 1, "HGNC_ID", ids.fillna(""))
+    return out
+
+
 with pd.ExcelWriter(args.xlsx_out) as xw:
 
     # 1) Sample Summary (single row)
@@ -1304,7 +1355,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         "ALT_FWD","ALT_REV","StrandBias_P","StrandBias","QC_Flags"
     ]
     empty_gaps_cols = [
-        "Gene","MANE_ID","Exon","RegionLabel","Chrom","ExonStart","ExonEnd","ExonLen",
+        "Gene","HGNC_ID","MANE_ID","Exon","RegionLabel","Chrom","ExonStart","ExonEnd","ExonLen",
         "Pct>=20x","Pct>=30x",
         "Gaps<20x_n","Gaps<20x_bp","Gaps<20x_intervals",
         "Gaps<30x_n","Gaps<30x_bp","Gaps<30x_intervals"
@@ -1395,7 +1446,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
 
         if gene_set:
             variants = variants[variants["Gene"].isin(gene_set)]
-        variants[variant_cols].to_excel(xw, index=False, sheet_name=variants_sheet)
+        with_hgnc(variants[variant_cols]).to_excel(xw, index=False, sheet_name=variants_sheet)
         reportable_sheets.append((variants_sheet, variants))
 
         # ---- coverage gaps sheet ----
@@ -1424,7 +1475,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         except Exception:
             pass
 
-        combined.to_excel(xw, index=False, sheet_name=gaps_sheet)
+        with_hgnc(combined).to_excel(xw, index=False, sheet_name=gaps_sheet)
 
         # ---- per-gene rollup sheet ----
         try:
@@ -1445,7 +1496,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
             # purpose) so downstream code can distinguish "unmeasured" from
             # "measured and 0%".
 
-        genes_cov.to_excel(xw, index=False, sheet_name=genes_cov_sheet)
+        with_hgnc(genes_cov).to_excel(xw, index=False, sheet_name=genes_cov_sheet)
 
     # 2-4) ACMG SF sheets (existing behaviour, sheet names preserved for
     # backwards compatibility with the HTML report reader).
@@ -1473,7 +1524,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         "ALT_FWD","ALT_REV","StrandBias_P","StrandBias","QC_Flags"
     ]
     df_pass = df[df["FILTER"]=="PASS"].copy()
-    df_pass[pass_cols].to_excel(xw, index=False, sheet_name="PASS variants")
+    with_hgnc(df_pass[pass_cols]).to_excel(xw, index=False, sheet_name="PASS variants")
 
     # ---- Exomiser + Prioritised -------------------------------------------
     _exo = load_exomiser(args.exomiser)
@@ -1483,7 +1534,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         _view = attach_strand_bias(exomiser_view(_exo), _sb_map, _vaf_map)
         if args.exomiser_top and args.exomiser_top > 0:
             _view = _view.head(args.exomiser_top)
-        _view.to_excel(xw, index=False, sheet_name="Exomiser")
+        with_hgnc(_view).to_excel(xw, index=False, sheet_name="Exomiser")
 
         # ---- Prioritised: everything we intend to report, in one sheet ----
         #
@@ -1590,6 +1641,6 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
             _p = _p[~(_pa >= args.report_max_af)]
 
         _p = _p.sort_values(["Scope", "Exo_Rank", "Gene"], kind="stable")
-        _p.to_excel(xw, index=False, sheet_name="Prioritised")
+        with_hgnc(_p).to_excel(xw, index=False, sheet_name="Prioritised")
 
 print(f"Wrote Excel report → {args.xlsx_out}")
