@@ -67,14 +67,32 @@ process CNVKIT_POSTPROCESS {
     // female-normalised reference made a normal male chrX read as cn = 0.
     def male_ref = params.cnv_pon_haploid_x ? '-y' : ''
     def haploid  = params.cnv_pon_haploid_x ? '--haploid-x-reference' : ''
+    // `cnvkit fix` takes the antitarget .cnn as a positional argument, so it
+    // always needs a file. When the capture's off-target bins have no reads
+    // cnvkit may write none at all, and main.nf then passes the placeholder.
+    //
+    // A header-only antitarget is safe here, and that is measured rather than
+    // assumed: `fix` on IQMM against pon.A.cnn gives a byte-identical .cnr
+    // (md5 e538ee5c2515183c56e29ed8ab8c1a2c, 189674 regions) whether it is
+    // given the real 14421-row antitarget file or a header-only one, because
+    // every antitarget bin on this capture has zero reads and `fix` drops them
+    // all. On a capture WITH off-target signal the two would differ, which is
+    // why main.nf warns instead of staying silent.
+    def anti = antitarget_cnn.name == 'NO_FILE' ? "${sample}.antitargetcoverage.cnn" : antitarget_cnn
+    def make_anti = antitarget_cnn.name == 'NO_FILE'
+        ? "echo 'WARNING: no antitarget coverage for ${sample}; calling on target bins only'\n" +
+          "    printf 'chromosome\\tstart\\tend\\tgene\\tlog2\\n' > ${sample}.antitargetcoverage.cnn"
+        : "true"
     """
+    ${make_anti}
+
     # Stop now if the PoN describes different bins than this sample has.
     python3 ${pon_check_script} ${target_cnn} ${pon}
 
     # CNVkit's own guess: recorded for the QC table, not used for calling.
     cnvkit.py sex ${target_cnn} > ${sample}.sexcheck.tsv
 
-    cnvkit.py fix ${target_cnn} ${antitarget_cnn} ${pon} -o ${sample}.cnr
+    cnvkit.py fix ${target_cnn} ${anti} ${pon} -o ${sample}.cnr
 
     cnvkit.py segment ${sample}.cnr \\
         -m cbs -t ${params.cnv_segment_threshold} --smooth-cbs --drop-low-coverage \\

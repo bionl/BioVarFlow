@@ -225,8 +225,38 @@ workflow COLLECT_VARIANT_CALLING_OUTPUTS {
             .map { target ->
                 def sample = target.parent.name
                 def anti   = file("${target.parent}/${target.name.replace('.targetcoverage.cnn', '.antitargetcoverage.cnn')}")
+
+                // On a capture whose off-target bins carry no reads, cnvkit can
+                // leave the antitarget coverage out entirely. That is not fatal:
+                // `fix` produces a byte-identical .cnr with a header-only
+                // antitarget as with the real 14421-row one, because it drops
+                // every zero-read antitarget bin anyway (checked on IQMM against
+                // pon.A.cnn). So fall back to the placeholder and let
+                // CNVKIT_POSTPROCESS synthesise the empty file, loudly -- on a
+                // capture that does have off-target signal the two would differ.
+                //
+                // Look for any antitargetcoverage.cnn in the directory first, so
+                // a real one under an unexpected prefix is used rather than
+                // silently discarded.
                 if (!isGCS && !anti.exists()) {
-                    error "❌ No antitargetcoverage.cnn beside ${target}. CNVkit's `fix` needs both."
+                    def found = file("${target.parent}/*antitargetcoverage.cnn", checkIfExists: false)
+                    if (found) {
+                        anti = found instanceof List ? found[0] : found
+                        System.err.println(
+                            "NOTE: ${target.name} has no matching antitargetcoverage.cnn; " +
+                            "using ${anti.name} from the same directory.")
+                    }
+                    else {
+                        anti = file("${workflow.projectDir}/assets/NO_FILE", checkIfExists: true)
+                        System.err.println(
+                            "\nWARNING: no antitargetcoverage.cnn for ${sample} in " +
+                            "${target.parent}.\n" +
+                            "         CNVkit wrote none, which happens when the capture's\n" +
+                            "         off-target bins have no reads. Calling continues on the\n" +
+                            "         target bins only, which is what the KHCC validation did.\n" +
+                            "         If this capture is expected to have off-target signal,\n" +
+                            "         check cnv_normal's qc/coverage_check.tsv.\n")
+                    }
                 }
                 tuple(sample, target, anti)
             }
