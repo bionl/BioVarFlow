@@ -224,7 +224,7 @@ workflow COLLECT_VARIANT_CALLING_OUTPUTS {
             }
             .map { target ->
                 def sample = target.parent.name
-                def anti   = file("${target.parent}/${target.name.replace('.targetcoverage.cnn', '.antitargetcoverage.cnn')}")
+                def anti   = file("${target.parent}/${target.name.replace('.targetcoverage.cnn', '.antitargetcoverage.cnn')}", checkIfExists: false)
 
                 // On a capture whose off-target bins carry no reads, cnvkit can
                 // leave the antitarget coverage out entirely. That is not fatal:
@@ -238,7 +238,9 @@ workflow COLLECT_VARIANT_CALLING_OUTPUTS {
                 // Look for any antitargetcoverage.cnn in the directory first, so
                 // a real one under an unexpected prefix is used rather than
                 // silently discarded.
-                if (!isGCS && !anti.exists()) {
+                // Checked on gs:// too, not just locally: a path handed to a
+                // process must exist wherever outdir lives, or staging fails.
+                if (!anti.exists()) {
                     def found = file("${target.parent}/*antitargetcoverage.cnn", checkIfExists: false)
                     if (found) {
                         anti = found instanceof List ? found[0] : found
