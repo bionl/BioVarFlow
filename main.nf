@@ -224,7 +224,8 @@ workflow COLLECT_VARIANT_CALLING_OUTPUTS {
             }
             .map { target ->
                 def sample = target.parent.name
-                def anti   = file("${target.parent}/${target.name.replace('.targetcoverage.cnn', '.antitargetcoverage.cnn')}", checkIfExists: false)
+                def dir    = "${outdir}/variant_calling/cnvkit/${sample}"
+                def anti   = file("${dir}/${target.name.replace('.targetcoverage.cnn', '.antitargetcoverage.cnn')}", checkIfExists: false)
 
                 // On a capture whose off-target bins carry no reads, cnvkit can
                 // leave the antitarget coverage out entirely. That is not fatal:
@@ -240,8 +241,14 @@ workflow COLLECT_VARIANT_CALLING_OUTPUTS {
                 // silently discarded.
                 // Checked on gs:// too, not just locally: a path handed to a
                 // process must exist wherever outdir lives, or staging fails.
+                //
+                // Both paths are built from `outdir`, never from
+                // `target.parent`: stringifying a CloudStoragePath drops
+                // `gs://<bucket>`, so "${target.parent}/x" comes back as the
+                // local path /processed/.../x, which never exists and fails at
+                // staging. `outdir` keeps the scheme.
                 if (!anti.exists()) {
-                    def found = file("${target.parent}/*antitargetcoverage.cnn", checkIfExists: false)
+                    def found = file("${dir}/*antitargetcoverage.cnn", checkIfExists: false)
                     if (found) {
                         anti = found instanceof List ? found[0] : found
                         System.err.println(
@@ -252,7 +259,7 @@ workflow COLLECT_VARIANT_CALLING_OUTPUTS {
                         anti = file("${workflow.projectDir}/assets/NO_FILE", checkIfExists: true)
                         System.err.println(
                             "\nWARNING: no antitargetcoverage.cnn for ${sample} in " +
-                            "${target.parent}.\n" +
+                            "${dir}.\n" +
                             "         CNVkit wrote none, which happens when the capture's\n" +
                             "         off-target bins have no reads. Calling continues on the\n" +
                             "         target bins only, which is what the KHCC validation did.\n" +
