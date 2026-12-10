@@ -38,7 +38,7 @@ class ExcelDataReader:
         self.debug = debug
         self.required_tabs = {
             'Sample Summary': True,
-            'ACMG SF (P-LP)': True,
+            'ACMG SF (Reportable)': True,
             'Coverage gaps': False,  # Optional
             'ACMG Genes Coverage': False,  # Optional
         }
@@ -62,11 +62,11 @@ class ExcelDataReader:
                     raise ValueError(f"Required tab '{tab_name}' not found in Excel file")
 
             # Special handling for ClinVar_Link column to extract URLs from HYPERLINK formulas
-            if 'ACMG SF (P-LP)' in excel_data:
-                excel_data['ACMG SF (P-LP)'] = self._extract_hyperlinks(
+            if 'ACMG SF (Reportable)' in excel_data:
+                excel_data['ACMG SF (Reportable)'] = self._extract_hyperlinks(
                     self.excel_path, 
-                    'ACMG SF (P-LP)', 
-                    excel_data['ACMG SF (P-LP)']
+                    'ACMG SF (Reportable)', 
+                    excel_data['ACMG SF (Reportable)']
                 )
 
             return excel_data
@@ -129,7 +129,7 @@ class ExcelDataReader:
         """Validate that required columns exist in each tab"""
         validations = {
             'Sample Summary': ['Sample_ID'],  # Add other required columns
-            'ACMG SF (P-LP)': ['Gene', 'HGVSc', 'HGVSp', 'ClinVar'],
+            'ACMG SF (Reportable)': ['Gene', 'HGVSc', 'HGVSp', 'ClinVar'],
         }
 
         for tab_name, required_columns in validations.items():
@@ -200,18 +200,24 @@ class ExcelDataReader:
 
     def _process_variant_data(self, data: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
         """Extract and filter variant data for Page 1 and 2"""
-        if 'ACMG SF (P-LP)' not in data:
+        if 'ACMG SF (Reportable)' not in data:
             return {
                 'page1_variants': [],
                 'page2_variants': []
             }
 
-        df = data['ACMG SF (P-LP)']
+        df = data['ACMG SF (Reportable)']
 
-        # No pathogenicity filter here: generate_lean_report_org.py already
-        # applied the identical contains("pathogenic") test when building this
-        # sheet, so re-filtering is redundant and risks the two tests drifting
-        # apart. Render every row the sheet contains.
+        # NO pathogenicity filter here. The sheet already defines membership --
+        # generate_lean_report_org.py keeps everything in the panel except what
+        # ClinVar confidently calls benign, then applies the gnomAD AF and VAF
+        # gates. Re-filtering on "pathogenic" would undo that and silently drop
+        # the VUS, conflicting and unannotated variants the sheet exists to
+        # surface.
+        #
+        # Page 1 instead applies _is_pathogenic_clinvar() below, so the
+        # "Pathogenic/Likely Pathogenic" heading stays accurate while everything
+        # else in the sheet still reaches the reader on page 2.
         pathogenic_variants = df
 
         # Split based on star rating (>=2 stars for Page 1, <2 stars for Page 2)

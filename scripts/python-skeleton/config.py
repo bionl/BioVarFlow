@@ -36,27 +36,20 @@ COLUMN_MAPPINGS = {
     }
 }
 
-# Filter Criteria
-FILTER_CRITERIA = {
-    "primary_variants": {
-        "clinvar_pathogenic": ["Pathogenic", "Likely pathogenic"],
-        "min_stars": 2  # Updated from 3 to 2 stars
-    },
-    "secondary_variants": {
-        "clinvar_pathogenic": ["Pathogenic", "Likely pathogenic"],
-        "max_stars": 1  # Less than 2 stars
-    },
-    "coverage_gaps": {
-        "min_coverage_threshold": 100  # Show genes with <100% coverage at 20x
-    }
-}
+# Filter criteria are NOT configured here. Sheet membership is decided by
+# scripts/generate_lean_report_org.py when it builds the workbook (ClinVar
+# exclusion of confidently-benign, --report-max-af, --report-min-vaf), and the
+# page-1 / page-2 split by _is_pathogenic_clinvar() plus the star test in
+# excel_reader.py. A FILTER_CRITERIA dict used to sit here describing a
+# pathogenic-only rule; nothing ever read it, and it no longer matched the
+# pipeline, so it was removed rather than left to be mistaken for live config.
 
 # File Name Patterns
 FILE_PATTERNS = {
     "excel_pattern": "{sample_id}_variants_lean_v1.xlsx",
     "csv_patterns": {
         "sample_summary": "Sample Summary-Table 1.csv",
-        "variants": "ACMG SF (P-LP)-Table 1.csv",
+        "variants": "ACMG SF (Reportable)-Table 1.csv",
         "coverage": "ACMG Genes Coverage-Table 1.csv",
         "coverage_gaps": "Coverage gaps-Table 1.csv",
         "pass_variants": "PASS variants-Table 1.csv"

@@ -60,6 +60,18 @@ p.add_argument("--prioritised-min-score", type=float, default=0.05,
                     "to be listed (default 0.05). Panel variants ranked by Exomiser are always "
                     "listed regardless of score. Set very high to make the tab a pure "
                     "panel/Exomiser intersection.")
+p.add_argument("--report-min-vaf", type=float, default=0.20,
+               help="Reportable sheets: drop variants below this VAF. Removes low-level "
+                    "artifacts, chiefly homopolymer-slippage indels, which the strand-bias "
+                    "check cannot assess. Applies to EVERY variant, Pathogenic/Likely_"
+                    "pathogenic included. Variants with no VAF (missing AD) are kept. "
+                    "Set 0 to disable.")
+p.add_argument("--report-max-af", type=float, default=0.01,
+               help="Reportable sheets: drop variants at or above this gnomAD AF. Applies to "
+                    "EVERY variant, Pathogenic/Likely_pathogenic included -- so this is the "
+                    "one gate that can remove a pathogenic founder variant (the case ACMG "
+                    "BA1/BS1 exists for). Variants absent from gnomAD are treated as rare "
+                    "and kept. Set 1 to disable.")
 p.add_argument("--strand-bias", default=None,
                help="strand_bias.py TSV: per-variant ALT_FWD/ALT_REV and Fisher p from the raw alignment")
 
@@ -294,7 +306,8 @@ def build_genes_coverage(df_in, sf_genes=None):
 
 def read_acmg_thresholds(th_path, sf_genes=None):
     """
-    Read mosdepth thresholds generated WITH ACMG BED (thresholds 20,30).
+    Read mosdepth thresholds generated WITH the panel BED (thresholds
+    10,20,30,50,100 -- see modules/vep.nf). Only 20X and 30X are used here.
     If 'region' column is missing, synthesize RegionLabel as 'chrom:start-end'.
     Returns per-exon rows with RegionLabel, Chrom, ExonStart, ExonEnd, ExonLen, Pct>=20x, Pct>=30x.
     """
@@ -302,8 +315,23 @@ def read_acmg_thresholds(th_path, sf_genes=None):
     if not th_path or not os.path.exists(th_path):
         return pd.DataFrame(columns=["RegionLabel","Chrom","ExonStart","ExonEnd","ExonLen","Pct>=20x","Pct>=30x","Gene","MANE_ID","Exon"])
 
-    df = pd.read_csv(th_path, sep="\t", comment="#", low_memory=False)
-    # Normalize column names
+    # Read WITH the header row. mosdepth writes
+    #   #chrom start end region 10X 20X 30X 50X 100X
+    # (modules/vep.nf runs it with --thresholds 10,20,30,50,100). Passing
+    # comment="#" stripped that line, so pandas took the first DATA row as the
+    # column names. Two things then went wrong silently:
+    #   1. that exon was consumed as the header and vanished from the sheet;
+    #   2. col("chrom") returned None, which fired the fixed-layout fallback
+    #      below and labelled column 4 "20X" and column 5 "30X" -- but with five
+    #      thresholds those columns are mosdepth's 10X and 20X. Every reported
+    #      "Pct>=20x" was really >=10x and every "Pct>=30x" really >=20x, and no
+    #      true >=30x figure reached the report at all.
+    # acmg_pct_regions_covered() already reads the file this way; keep the two
+    # in step.
+    df = pd.read_csv(th_path, sep="\t", compression="infer", header=0,
+                     low_memory=False)
+    # Normalize column names ('#chrom' -> 'chrom')
+    df.columns = [str(c).lstrip("#") for c in df.columns]
     cols = {c.lower(): c for c in df.columns}
     def col(name, default=None): return cols.get(name.lower(), default)
 
@@ -743,6 +771,39 @@ def clinvar_stars_from_revstat(revstat: str) -> int:
 def clinvar_star_glyph(n):
     return "★"*int(n) if isinstance(n,(int,float)) and n>=0 else ""
 
+def is_benign_clinvar(clinvar_val):
+    """
+    True only for an exact Benign / Likely_benign classification (including
+    combined "Benign/Likely_benign" and "Benign&Likely_benign").
+
+    Used to EXCLUDE variants from the reportable sheet: inside a curated panel
+    we surface everything except what ClinVar has actually called benign.
+    Deliberately exact-token, so terms that merely contain the word -- e.g.
+    "Conflicting_classifications_of_pathogenicity" -- are not treated as benign
+    and stay in the sheet.
+
+    This tests the CLASSIFICATION only. The review-star threshold is applied by
+    the caller, which drops a variant only when this returns True AND
+    ClinVar_Stars >= 2 -- i.e. only confidently-benign calls are excluded.
+    Benign entries with 0-1 stars are retained, on the basis that a single
+    unreviewed submitter is not strong enough evidence to hide a variant inside
+    a curated panel.
+
+    The star test must never be applied on its own: >= 2 stars alone would
+    delete high-confidence PATHOGENIC findings, the most reportable variants
+    in the panel.
+
+    Kept identical to the HemOnc and Morbid branches so the reportable sheet
+    means the same thing on every germline branch.
+    """
+    if not clinvar_val:
+        return False
+    exact = {"benign", "likely benign"}
+    for tok in re.split(r"[&/|,]", str(clinvar_val)):
+        if tok.strip().lower().replace("_", " ") in exact:
+            return True
+    return False
+
 def clinvar_url_from_row(r):
     """
     Build a ClinVar URL for a variant row.
@@ -1180,7 +1241,17 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
 
     pd.DataFrame([ss]).to_excel(xw, index=False, sheet_name="Sample Summary")
 
-    # 2) ACMG SF (P/LP) — filter by ClinVar and (optionally) SF gene list
+    # 2) ACMG SF reportable sheet — ClinVar (exclude confidently-benign),
+    #    gnomAD AF < --report-max-af, VAF >= --report-min-vaf, and (optionally)
+    #    the SF gene list. Same criteria and same sheet name as the HemOnc and
+    #    Morbid branches, so "reportable" means one thing on every germline
+    #    branch.
+    #
+    #    This sheet was called "ACMG SF (P-LP)" until the criteria changed. It
+    #    is no longer a P/LP sheet -- it carries VUS, conflicting, unannotated
+    #    and low-star benign variants too -- so the name moved with the
+    #    semantics. Consumers of the name that moved with it:
+    #    scripts/python-skeleton/{excel_reader,config,test_generation}.py.
     
     acmg = df.copy()
     acmg["ClinVar_URL"] = acmg.apply(clinvar_url_from_row, axis=1)
@@ -1189,10 +1260,58 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         return f'=HYPERLINK("{u}","{u}")' if u else ""
 
     acmg["ClinVar_Link"] = acmg["ClinVar_URL"].map(make_hyperlink)
+
+    # ---- ClinVar: exclusion, not inclusion -------------------------------
+    # Inside a curated gene panel we report everything EXCEPT what ClinVar has
+    # confidently called benign -- Benign / Likely_benign carrying >= 2 review
+    # stars. Retained: pathogenic, likely pathogenic, conflicting, VUS, benign
+    # with 0-1 stars, and variants with no ClinVar entry at all.
+    #
+    # This replaces a substring test, `ClinVar.str.contains("pathogenic")`,
+    # which also matched "Conflicting_classifications_of_pathogenicity". With
+    # no frequency or VAF gate behind it, that put 12 of 14 rows on the HG003
+    # ACMG SF sheet as 0-star conflicting variants at gnomAD 2.5%-98.4%, one of
+    # them at AF 0.9835 with VAF 1.000.
+    #
+    # The star gate qualifies the benign exclusion ONLY. Testing stars alone
+    # would delete high-confidence pathogenic calls. Missing or unparseable
+    # star values count as 0, so an unrated benign entry is kept rather than
+    # silently dropped.
     if "ClinVar" in acmg.columns:
-        acmg = acmg[acmg["ClinVar"].astype(str).str.contains("pathogenic", case=False, na=False)]
-    else:
-        acmg = acmg.iloc[0:0]
+        _benign = acmg["ClinVar"].map(is_benign_clinvar)
+        _stars = (pd.to_numeric(acmg["ClinVar_Stars"], errors="coerce").fillna(0)
+                  if "ClinVar_Stars" in acmg.columns else 0)
+        acmg = acmg[~(_benign & (_stars >= 2))]
+
+    # ---- VAF floor and population-frequency gate -------------------------
+    # Both gates apply to EVERY variant, Pathogenic/Likely_pathogenic included.
+    # A pathogenic call below the VAF floor is still a call we cannot stand
+    # behind at that allele fraction, and the gnomAD gate is deliberately
+    # absolute too -- which does mean it can drop a pathogenic founder variant,
+    # the BA1/BS1 case. That is the one place either gate removes something a
+    # reviewer might want. There is no P/LP exemption anywhere in this block;
+    # do not add one without also changing both --report-* help strings.
+    #
+    # Kept identical to the HemOnc and Morbid branches (1% gnomAD, 0.20 VAF) so
+    # the reportable sheet means the same thing on every germline branch.
+    # Both are ANDed, so application order does not affect the result.
+    if args.report_min_vaf > 0:
+        # Use the VAF column, which the multiallelic reconciliation pass already
+        # computed against site-level depth (AD_Ref + every ALT's AD).
+        # Recomputing AD_Alt/(AD_Ref+AD_Alt) here would reproduce the bug that
+        # pass exists to fix: after `norm -m -any` those are the SPLIT depths,
+        # so at a 1/2 site the sibling allele is missing from the denominator
+        # and the ratio is inflated.
+        _vaf = pd.to_numeric(acmg.get("VAF"), errors="coerce")
+        # NaN VAF (missing AD) is kept: absence of evidence is not evidence to
+        # drop a variant from a clinical sheet.
+        acmg = acmg[~(_vaf < args.report_min_vaf)]
+
+    if args.report_max_af < 1:
+        _af = pd.to_numeric(acmg.get("gnomAD_AF"), errors="coerce")
+        # Absent from gnomAD (NaN) means rare, so it is kept.
+        acmg = acmg[~(_af >= args.report_max_af)]
+
     if sf_genes:
         acmg = acmg[acmg["Gene"].isin(sf_genes)]
     acmg_cols = [
@@ -1201,7 +1320,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         # Raw-alignment strand bias: advisory, never a filter. See strand_bias.py.
         "ALT_FWD","ALT_REV","StrandBias_P","StrandBias","QC_Flags"
     ]
-    acmg[acmg_cols].to_excel(xw, index=False, sheet_name="ACMG SF (P-LP)")
+    acmg[acmg_cols].to_excel(xw, index=False, sheet_name="ACMG SF (Reportable)")
     _reportable = acmg          # kept for the Prioritised sheet below
 
     # 3) Coverage gaps in ACMG SF genes (or all genes if no list)
@@ -1333,9 +1452,9 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
             _tx, _c, _pr = split_exomiser_hgvs(_e.get("HGVS"))
             _sb = _sb_by_variant.get(_key)
             # Panel says where the GENE sits; Scope says why the row is here.
-            # An Exomiser hit in a panel gene that did not qualify for the P-LP
-            # sheet is PANEL_VUS, not OFF_PANEL -- the gene is on panel, only
-            # the variant fell short of the reportable classification.
+            # An Exomiser hit in a panel gene that did not qualify for the
+            # reportable sheet is PANEL_VUS, not OFF_PANEL -- the gene is on
+            # panel, only the variant fell short of the reportable criteria.
             _on_panel = str(_e.get("Gene")) in _panel_genes
             _rows.append({
                 "Scope": "PANEL_VUS" if _on_panel else "OFF_PANEL",
