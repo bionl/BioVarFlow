@@ -6,6 +6,7 @@ params.bed         = params.bed         ?: "${workflow.projectDir}/data/ACMG_SF_
 params.outdir      = params.outdir      ?: "results"
 params.scriptdir   = params.scriptdir   ?: "${workflow.projectDir}/scripts"
 params.template_dir= params.template_dir?: "${workflow.projectDir}/scripts/template-files"
+params.gene_hgnc   = params.gene_hgnc   ?: "${workflow.projectDir}/data/gene_to_hgnc.tsv"
 
 params.run_vep     = params.run_vep     ?: true
 params.min_dp   = params.min_dp   ?: 10
@@ -529,8 +530,15 @@ process LeanReport {
     each path(script)
     each path(mane_map)
     each path(panel_genes)
+    each path(gene_hgnc)
   output:
-    tuple val(meta), path("${meta.sample}_report/${meta.sample}_variants.xlsx")
+    tuple val(meta), path("${meta.sample}_report/${meta.sample}_variants.xlsx"), emit: xlsx
+    // Reportable variants as a VCF, for variant interpretation and
+    // classification. Emitted separately from the workbook because the two have
+    // different consumers: the workbook goes to the reporting template, this
+    // goes to the interpretation platform. Written by the same script, from the
+    // same dataframe as the reportable sheet, so the two always agree.
+    tuple val(meta), path("${meta.sample}_report/${meta.sample}.reportable.vcf"), emit: reportable_vcf
   script:
     def sample = meta.sample
   """
@@ -538,6 +546,7 @@ process LeanReport {
   python ${script} \
     $vcf $exon_cov $r1r2 $frstrand ${sample}_report/${sample}_variants.xlsx \
     --sample-id ${sample} --assay ${meta.assay} --build GRCh38 \
+    --reportable-vcf ${sample}_report/${sample}.reportable.vcf \
     --flagstat ${flagstat} --stats ${stats} \
     --mosdepth-summary ${mosdepth_summary} \
     --acmg-thresholds ${thresholds} \
@@ -547,8 +556,34 @@ process LeanReport {
     --sites-vcf ${sites_vcf} \
     --mane ${mane_map} \
     --panel-genes ${panel_genes} \
+    --gene-hgnc ${gene_hgnc} \
     --exomiser ${exomiser_tsv} \
     --exomiser-top ${params.exomiser_top}
+  """
+}
+
+// Compress and index the reportable VCF that LeanReport wrote.
+//
+// Split from LeanReport on purpose: the python-bionl container has no bgzip or
+// tabix, and the bcftools container has no pandas/openpyxl, so neither can do
+// both halves. Same reason StrandBiasPileup/StrandBiasTest are two processes.
+//
+// `bcftools view -Oz` rather than a bare bgzip: it reparses the file on the way
+// through, so a malformed record or a header the writer broke fails here, in
+// the pipeline, instead of in the interpretation platform.
+process ReportableVCF {
+  tag { "${meta.sample} (${meta.assay})" }
+  publishDir "${params.outdir}/${meta.sample}/reports", mode: 'copy'
+  input:
+    tuple val(meta), path(vcf)
+  output:
+    tuple val(meta),
+          path("${meta.sample}.reportable.vcf.gz"),
+          path("${meta.sample}.reportable.vcf.gz.tbi")
+  script:
+  """
+  bcftools view -Oz -o ${meta.sample}.reportable.vcf.gz ${vcf}
+  bcftools index -t ${meta.sample}.reportable.vcf.gz
   """
 }
 
@@ -720,6 +755,10 @@ workflow POST_SAREK {
       .join(exomiser_ch, remainder: true)
       .filter { s, tup, exo -> tup != null }
       .map    { s, tup, exo -> tup + [ exo ?: no_exomiser ] }
-    LeanReport(lean_with_exo_ch, script_ch, mane_map_ch, panel_genes_ch)
-    GENERATE_ACMG_REPORT(LeanReport.out, report_script_ch, template_dir_ch)
+    gene_hgnc_ch = Channel.fromPath(params.gene_hgnc, checkIfExists: true).first()
+    LeanReport(lean_with_exo_ch, script_ch, mane_map_ch, panel_genes_ch, gene_hgnc_ch)
+    GENERATE_ACMG_REPORT(LeanReport.out.xlsx, report_script_ch, template_dir_ch)
+    // Reportable variants as an indexed VCF, for variant interpretation and
+    // classification. Parallel to the workbook, not derived from it.
+    ReportableVCF(LeanReport.out.reportable_vcf)
 }

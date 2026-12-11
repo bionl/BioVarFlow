@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import sys, os, re, argparse, collections, gzip
 import pandas as pd
-from cyvcf2 import VCF
+from cyvcf2 import VCF, Writer
 from urllib.parse import quote_plus, unquote
 
 # -------------------------
@@ -72,6 +72,22 @@ p.add_argument("--report-max-af", type=float, default=0.01,
                     "one gate that can remove a pathogenic founder variant (the case ACMG "
                     "BA1/BS1 exists for). Variants absent from gnomAD are treated as rare "
                     "and kept. Set 1 to disable.")
+p.add_argument("--gene-hgnc", default=None,
+               help="TSV mapping gene SYMBOL to HGNC ID (symbol<tab>hgnc_id, with header), "
+                    "from the NCBI MANE summary. Adds an HGNC_ID column beside Gene on every "
+                    "sheet that names genes. One shared source so a gene shows the same ID on "
+                    "every sheet, including coverage sheets where the gene has no variant and "
+                    "VEP therefore never ran on it. Omitted or unreadable: HGNC_ID is blank.")
+p.add_argument("--reportable-vcf", default=None,
+               help="Also write the reportable variants as a VCF at this path, for variant "
+                    "interpretation and classification. Contains exactly the rows of the "
+                    "reportable sheet -- same ClinVar, gnomAD AF and VAF gates -- carried over "
+                    "from the input VCF with every INFO field, CSQ annotation and FORMAT value "
+                    "intact. Written uncompressed; the pipeline bgzips and indexes it. Matching "
+                    "is on (CHROM, POS, REF, ALT), so one allele of a multiallelic site can be "
+                    "reportable while its sibling is not -- which is why this is not done with "
+                    "`bcftools view -T`, whose tab-delimited targets file matches on position "
+                    "only and would emit both.")
 p.add_argument("--strand-bias", default=None,
                help="strand_bias.py TSV: per-variant ALT_FWD/ALT_REV and Fisher p from the raw alignment")
 
@@ -1200,6 +1216,63 @@ for _c in ("QC_Flags", "ALT_FWD", "ALT_REV", "StrandBias_P", "StrandBias", "Mult
     if _c not in df.columns:
         df[_c] = pd.NA
 
+# ---------------------------------------------------------------------------
+# HGNC IDs
+#
+# One shared symbol -> HGNC map for every sheet, rather than VEP's per-variant
+# HGNC_ID CSQ field. VEP's value is correct and agrees with this map (checked on
+# HemOnc: 130/130 distinct SYMBOL/HGNC pairs in a real run), but it only exists
+# where a variant was annotated. The coverage and per-gene rollup sheets list
+# every panel gene, including genes with no variant, so VEP alone would leave
+# those rows blank and the same gene could carry an ID on one sheet and not
+# another.
+#
+# Ported from the HemOnc branch so a gene carries the same identifier on every
+# branch's report.
+# ---------------------------------------------------------------------------
+def load_gene_hgnc(path):
+    """symbol -> 'HGNC:nnnn'. Returns {} when the file is missing or unusable."""
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return {}
+    try:
+        d = pd.read_csv(path, sep="\t", dtype=str)
+    except Exception:
+        return {}
+    if d.shape[1] < 2:
+        return {}
+    sym, hid = d.columns[0], d.columns[1]
+    d = d[[sym, hid]].dropna()
+    return dict(zip(d[sym].astype(str).str.strip(), d[hid].astype(str).str.strip()))
+
+
+GENE_HGNC = load_gene_hgnc(args.gene_hgnc)
+
+
+def with_hgnc(df, gene_col="Gene"):
+    """Insert an HGNC_ID column immediately after `gene_col`.
+
+    Applied to the frame that is about to be written, after column selection,
+    so the sheet column lists stay unchanged. A no-op when the frame has no
+    gene column, so it is safe on every sheet. Unmapped symbols get "" rather
+    than NaN, which keeps the cell empty instead of showing 'nan'.
+
+    The already-present check is a deliberate addition to the HemOnc version.
+    There, the empty-gaps column template declares HGNC_ID itself, so a run
+    whose gaps frame came out empty reached insert() with the column already
+    there and died on `cannot insert HGNC_ID, already exists`. Returning the
+    frame untouched is right either way: the column it would add is the column
+    already present.
+    """
+    if df is None or gene_col not in getattr(df, "columns", []):
+        return df
+    if "HGNC_ID" in df.columns:
+        return df
+    out = df.copy()
+    ids = out[gene_col].astype(str).str.strip().map(GENE_HGNC)
+    out.insert(out.columns.get_loc(gene_col) + 1, "HGNC_ID", ids.fillna(""))
+    return out
+
+
 # -------------------------
 # Build tabs
 # -------------------------
@@ -1316,12 +1389,66 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         acmg = acmg[acmg["Gene"].isin(sf_genes)]
     acmg_cols = [
         "Gene","Variant","HGVSc","HGVSp","MANE_ID","Zygosity","GT","AD_Ref","AD_Alt","DP","GQ","QUAL",
+        # VAF decides membership of this sheet (--report-min-vaf), so it has to
+        # be visible: a reviewer cannot otherwise see why a variant is here or
+        # why one they expected is not. It must come from this column and not be
+        # recomputed from AD_Ref/AD_Alt -- after `bcftools norm -m -any` those
+        # are the SPLIT depths, so at a multiallelic site that ratio is inflated
+        # (the 0,24,17 site that read VAF 1.000 for both alleles). Multiallelic
+        # marks the rows where that distinction bites.
+        "VAF","Multiallelic",
         "Consequence","Exon","Intron","ClinVar","ClinVar_ReviewStatus","ClinVar_Stars","ClinVar_StarsGlyph","ClinVar_Link","gnomAD_AF","REVEL","SpliceAI_DS_max","SpliceAI_Event","BayesDel_score","AM_Pathogenicity","AM_Class","HGVS_full",
         # Raw-alignment strand bias: advisory, never a filter. See strand_bias.py.
         "ALT_FWD","ALT_REV","StrandBias_P","StrandBias","QC_Flags"
     ]
-    acmg[acmg_cols].to_excel(xw, index=False, sheet_name="ACMG SF (Reportable)")
+    with_hgnc(acmg[acmg_cols]).to_excel(xw, index=False, sheet_name="ACMG SF (Reportable)")
     _reportable = acmg          # kept for the Prioritised sheet below
+
+    # ---- reportable VCF for variant interpretation -----------------------
+    # The interpretation and classification step needs the reportable variants
+    # as a VCF, not a spreadsheet. It is written HERE, from the same dataframe
+    # that was just written to the sheet, so the two cannot disagree: there is
+    # one definition of "reportable" and both outputs are projections of it.
+    # Re-deriving the filters in bcftools would create a second source of truth
+    # that drifts the first time a threshold changes.
+    #
+    # Matching is on the full (CHROM, POS, REF, ALT) tuple. Position alone is
+    # not enough: the input is post-`bcftools norm -m -any`, so a multiallelic
+    # site arrives as several records sharing a POS, and the VAF floor routinely
+    # keeps one and drops another (homopolymer indels -- 5 such positions in the
+    # HG003 panel set). `bcftools view -T` cannot express this; its
+    # tab-delimited targets file matches on position and ignores the REF/ALT
+    # columns, verified against bcftools 1.20, so it would emit the dropped
+    # sibling alongside the kept allele.
+    if args.reportable_vcf:
+        # Column names are Chrom/Pos/Ref/Alt -- the title-case keys built into
+        # `rec` above, NOT the upper-case CHROM/POS/REF/ALT used by the
+        # strand_bias.py TSV elsewhere in this file.
+        _keys = set(zip(_reportable["Chrom"].astype(str),
+                        _reportable["Pos"].astype(int),
+                        _reportable["Ref"].astype(str),
+                        _reportable["Alt"].astype(str)))
+        # Second pass: the reader opened at the top is exhausted by the record
+        # loop. Reopening is cheap -- this VCF is already panel- and
+        # DP/QUAL-filtered (hundreds of records, not millions).
+        _src = VCF(args.vcf)
+        _w = Writer(args.reportable_vcf, _src)
+        _written = 0
+        for _v in _src:
+            _alt = ",".join(_v.ALT) if _v.ALT else ""
+            if (str(_v.CHROM), int(_v.POS), str(_v.REF), _alt) in _keys:
+                _w.write_record(_v)
+                _written += 1
+        _w.close()
+        _src.close()
+        # A mismatch here means the key tuple stopped round-tripping (an ALT
+        # representation changed, or POS became a string). Fail loudly rather
+        # than hand the interpretation team a silently short VCF.
+        if _written != len(_keys):
+            sys.exit(f"--reportable-vcf: wrote {_written} records for "
+                     f"{len(_keys)} reportable variants "
+                     f"({len(_reportable)} sheet rows). Refusing to emit an "
+                     f"incomplete VCF.")
 
     # 3) Coverage gaps in ACMG SF genes (or all genes if no list)
     combined_df = pd.DataFrame(columns=[
@@ -1354,7 +1481,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
     except Exception:
         pass
 
-    combined_df.to_excel(xw, index=False, sheet_name="Coverage gaps")
+    with_hgnc(combined_df).to_excel(xw, index=False, sheet_name="Coverage gaps")
 
     # 4) Build from the thresholds-per-exon table if you have it
     try:
@@ -1364,7 +1491,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         # Otherwise fall back to the combined_df you already created for Coverage gaps
         genes_cov = build_genes_coverage(combined_df, sf_genes=sf_genes if len(sf_genes)>0 else None)
 
-    genes_cov.to_excel(xw, index=False, sheet_name="ACMG SF Genes Coverage")
+    with_hgnc(genes_cov).to_excel(xw, index=False, sheet_name="ACMG SF Genes Coverage")
 
     # 5) PASS variant table
     pass_cols = [
@@ -1373,7 +1500,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         # Raw-alignment strand bias: advisory, never a filter. See strand_bias.py.
         "ALT_FWD","ALT_REV","StrandBias_P","StrandBias","QC_Flags"
     ]
-    df[df["FILTER"]=="PASS"][pass_cols].to_excel(xw, index=False, sheet_name="PASS variants")
+    with_hgnc(df[df["FILTER"]=="PASS"][pass_cols]).to_excel(xw, index=False, sheet_name="PASS variants")
 
     # ---- Exomiser + Prioritised -------------------------------------------
     # Exomiser ranks the WHOLE callset against the patient's HPO terms,
@@ -1388,7 +1515,7 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         _view = attach_strand_bias(exomiser_view(_exo), _sb_map, _vaf_map)
         if args.exomiser_top and args.exomiser_top > 0:
             _view = _view.head(args.exomiser_top)
-        _view.to_excel(xw, index=False, sheet_name="Exomiser")
+        with_hgnc(_view).to_excel(xw, index=False, sheet_name="Exomiser")
 
         # Prioritised: a SUPERSET, not an intersection.
         #   PANEL_REPORTABLE  every row of the ACMG SF sheet, with the Exomiser
@@ -1488,8 +1615,9 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         # in from outside the panel -- reviewer reading order, not alphabetical.
         _scope_order = {"PANEL_REPORTABLE": 0, "PANEL_VUS": 1, "OFF_PANEL": 2}
         _prio["_o"] = _prio["Scope"].map(_scope_order).fillna(9)
-        _prio.sort_values(["_o", "Exo_Rank", "Gene"], kind="stable") \
-             .drop(columns=["_o"]) \
-             .to_excel(xw, index=False, sheet_name="Prioritised")
+        with_hgnc(
+            _prio.sort_values(["_o", "Exo_Rank", "Gene"], kind="stable")
+                 .drop(columns=["_o"])
+        ).to_excel(xw, index=False, sheet_name="Prioritised")
 
 print(f"Wrote Excel report → {args.xlsx_out}")
