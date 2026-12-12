@@ -47,11 +47,28 @@
           "description": "Identifier for this pipeline run. Written into the first column of ${outdir}/manifest/run_output_manifest.tsv. If omitted, Nextflow's auto-generated workflow.runName is used."
         }
       }
+    },
+    "panel_options": {
+      "title": "Clinical panel",
+      "type": "object",
+      "fa_icon": "fas fa-dna",
+      "description": "Which gene panel the report covers. Sets the capture BED and the extra report tabs.",
+      "properties": {
+        "panel": {
+          "type": "string",
+          "title": "Panel",
+          "description": "acmg_sf: ACMG SF genes only. hemonc: ACMG SF + HemOnc genes. morbid: ACMG SF + Morbid genes. ACMG SF tabs are always written; hemonc and morbid add a Reportable, Coverage gaps and Genes Coverage tab for their own genes.",
+          "default": "acmg_sf",
+          "enum": ["acmg_sf", "hemonc", "morbid"],
+          "fa_icon": "fas fa-list-check"
+        }
+      }
     }
   },
 
   "allOf": [
-    { "$ref": "#/$defs/io_options" }
+    { "$ref": "#/$defs/io_options" },
+    { "$ref": "#/$defs/panel_options" }
   ],
 
   "required": ["outdir", "input"],

@@ -2,7 +2,8 @@
 nextflow.enable.dsl=2
 
 // -------- Parameters (used by processes) --------
-params.bed         = params.bed         ?: "${workflow.projectDir}/data/ACMG_SF_MANE_exons_50bp.bed"
+// params.bed is resolved from params.panel in nextflow.config. A default here
+// would run at include time, BEFORE main.nf, and pin every panel to one BED.
 params.outdir      = params.outdir      ?: "results"
 params.scriptdir   = params.scriptdir   ?: "${workflow.projectDir}/scripts"
 params.template_dir= params.template_dir?: "${workflow.projectDir}/scripts/template-files"
@@ -529,6 +530,11 @@ process LeanReport {
           path(exomiser_tsv)
     each path(script)
     each path(mane_map)
+    each path(sf_genes)
+    // The extra panel's gene list, or assets/NO_PANEL for an ACMG-SF-only run.
+    // A separate placeholder from NO_FILE on purpose: exomiser_tsv already uses
+    // NO_FILE, and two inputs staged under one filename is a Nextflow input
+    // collision.
     each path(panel_genes)
     each path(gene_hgnc)
   output:
@@ -541,6 +547,8 @@ process LeanReport {
     tuple val(meta), path("${meta.sample}_report/${meta.sample}.reportable.vcf"), emit: reportable_vcf
   script:
     def sample = meta.sample
+    def panel_opt = panel_genes.name == 'NO_PANEL' ? '' :
+        "--panel-genes ${panel_genes} --panel-name '${params.panel_name}'"
   """
   mkdir -p ${sample}_report
   python ${script} \
@@ -555,7 +563,7 @@ process LeanReport {
     --strand-bias ${strand_bias} \
     --sites-vcf ${sites_vcf} \
     --mane ${mane_map} \
-    --panel-genes ${panel_genes} \
+    --sf-genes ${sf_genes} ${panel_opt} \
     --gene-hgnc ${gene_hgnc} \
     --exomiser ${exomiser_tsv} \
     --exomiser-top ${params.exomiser_top}
@@ -742,10 +750,14 @@ workflow POST_SAREK {
     // costing the reports entirely. The workbook simply omits the two tabs.
     // Defined here because both LeanReport (off-panel transcripts on the
     // Prioritised sheet) and MergeVariantsTable consume it.
-    // Splits the Prioritised tab into PANEL_VUS / OFF_PANEL. Deliberately NOT
-    // --sf-genes: that would also gate the ACMG, coverage-gap and thresholds
-    // sheets, which are currently scoped by the capture BED alone.
-    panel_genes_ch = Channel.fromPath("${workflow.projectDir}/data/acmg_sf_gene_list.txt",
+    // Gene sets for the report tabs. --sf-genes is now ALWAYS passed: with a
+    // merged ACMG SF + panel BED the ACMG tabs must be scoped by gene list, or
+    // they would carry the panel's genes too. On the ACMG-only BED this changes
+    // nothing for coverage (the BED holds exactly the 84 SF genes); see the
+    // report script for the one variant-level effect (VEP --pick may assign a
+    // variant in an SF exon's padding to a neighbouring non-SF gene).
+    sf_genes_ch    = Channel.fromPath(params.sf_genes, checkIfExists: true).first()
+    panel_genes_ch = Channel.fromPath(params.panel_genes ?: "${workflow.projectDir}/assets/NO_PANEL",
                                       checkIfExists: true).first()
     mane_map_ch = Channel.fromPath("${workflow.projectDir}/data/mane_enst_to_refseq.tsv",
                                    checkIfExists: true).first()
@@ -756,7 +768,7 @@ workflow POST_SAREK {
       .filter { s, tup, exo -> tup != null }
       .map    { s, tup, exo -> tup + [ exo ?: no_exomiser ] }
     gene_hgnc_ch = Channel.fromPath(params.gene_hgnc, checkIfExists: true).first()
-    LeanReport(lean_with_exo_ch, script_ch, mane_map_ch, panel_genes_ch, gene_hgnc_ch)
+    LeanReport(lean_with_exo_ch, script_ch, mane_map_ch, sf_genes_ch, panel_genes_ch, gene_hgnc_ch)
     GENERATE_ACMG_REPORT(LeanReport.out.xlsx, report_script_ch, template_dir_ch)
     // Reportable variants as an indexed VCF, for variant interpretation and
     // classification. Parallel to the workbook, not derived from it.

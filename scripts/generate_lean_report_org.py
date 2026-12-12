@@ -50,11 +50,19 @@ p.add_argument("--exomiser-top", type=int, default=0,
                     "Exomiser emitted -- 745 for IQMM. Set a positive number to cap the tab; the "
                     "full TSV and HTML are published under <outdir>/exomiser either way.")
 p.add_argument("--panel-genes", default=None,
-               help="Gene symbols on the capture panel, one per line. Used ONLY to split the "
-                    "Prioritised tab into PANEL_VUS and OFF_PANEL -- unlike --sf-genes it does "
-                    "not filter any sheet. Without it the panel is inferred from the genes "
-                    "present in this sample's report, which misses panel genes the sample has "
-                    "no calls in.")
+               help="Gene list for an ADDITIONAL clinical panel on top of ACMG SF (one SYMBOL "
+                    "per line), e.g. data/hemonc.txt or data/morbid.txt. When given, three more "
+                    "tabs are written, named from --panel-name: '<name> (Reportable)', '<name> "
+                    "Coverage gaps' and '<name> Genes Coverage', under the same ClinVar, gnomAD "
+                    "and VAF criteria as the ACMG SF tabs. Omit for an ACMG-SF-only run. "
+                    "Replaces the per-branch --hemonc-genes / --morbid-genes. Together with "
+                    "--sf-genes it also defines 'on panel' for the Prioritised tab's "
+                    "PANEL_VUS / OFF_PANEL split.")
+p.add_argument("--panel-name", default=None,
+               help="Display name of the --panel-genes panel, used for its tab names and the "
+                    "Prioritised 'Panel' column (e.g. 'HemOnc', 'Morbid'). Defaults to 'Panel'. "
+                    "At most 16 characters: Excel caps sheet names at 31, and the longest "
+                    "suffix is ' Genes Coverage'.")
 p.add_argument("--prioritised-min-score", type=float, default=0.05,
                help="Prioritised tab: minimum Exomiser combined score for an OFF-panel variant "
                     "to be listed (default 0.05). Panel variants ranked by Exomiser are always "
@@ -412,11 +420,25 @@ def read_acmg_thresholds(th_path, sf_genes=None):
 import os
 import pandas as pd
 
-def acmg_pct_regions_covered(th_path, min_depth=20):
+def acmg_pct_regions_covered(th_path, min_depth=20, gene_set=None, key_prefix="ACMG"):
     """
-    Compute % of ACMG regions fully covered at >= min_depth using mosdepth thresholds output.
+    Compute % of regions fully covered at >= min_depth using mosdepth thresholds output.
     Expects columns like: #chrom, start, end, region, 10X, 20X, 30X, ...
-    Returns: {"ACMG_PctRegionsCovered": 97.35, "ACMG_RegionsCovered": N, "ACMG_RegionsTotal": M}
+
+    Parameters
+    ----------
+    gene_set : iterable[str] or None
+        If provided, restrict the calculation to rows whose `region` column
+        starts with a GENE symbol in this set (assumes `GENE|TRANSCRIPT` labels
+        in the source BED). If None, all regions are used (legacy behaviour).
+    key_prefix : str
+        Prefix for the returned metric keys. Default "ACMG" preserves the
+        legacy keys ("ACMG_PctRegionsCovered", ...). Pass e.g. "Morbid" to
+        produce parallel Morbid-scoped metrics.
+
+    Returns
+    -------
+    dict with keys: {prefix}_PctRegionsCovered, {prefix}_RegionsCovered, {prefix}_RegionsTotal
     """
     out = {}
     if not th_path or not os.path.exists(th_path):
@@ -439,9 +461,21 @@ def acmg_pct_regions_covered(th_path, min_depth=20):
     chrom = pick_exact({"chrom", "chr"}, cols[0] if cols else None)
     start = pick_exact({"start"}, cols[1] if len(cols) > 1 else None)
     end   = pick_exact({"end"},   cols[2] if len(cols) > 2 else None)
+    region_col = pick_exact({"region", "target", "name"}, None)  # mosdepth uses 'region' when --by had a 4th column
 
     if chrom is None or start is None or end is None:
         return out
+
+    # 3b) Optional gene-set scoping: keep only rows whose region label's gene
+    #     portion (before the first '|') is in gene_set.
+    if gene_set:
+        if region_col and region_col in df.columns:
+            gene_series = df[region_col].astype(str).str.split("|", n=1).str[0]
+            df = df[gene_series.isin(set(gene_set))].copy()
+        # If no region column exists we can't scope by gene → keep behaviour
+        # equivalent to "no rows match" so metrics reflect the empty scope.
+        else:
+            df = df.iloc[0:0].copy()
 
     # 4) Find the threshold column (prefer exact "20X", else any col whose digits == 20)
     preferred = f"{int(min_depth)}X"
@@ -478,13 +512,13 @@ def acmg_pct_regions_covered(th_path, min_depth=20):
     if total_regions == 0:
         return out
 
-    # 7) A region is "fully covered" if all bases in that region have depth >= min_depth:
+    # 7) An exon interval is "covered" if all its bases have depth >= min_depth:
     covered = int((grp["thr_sum"] >= grp["len_sum"]).sum())
     pct = round(covered / total_regions * 100.0, 2)
 
-    out["ACMG_PctRegionsCovered"] = pct
-    out["ACMG_RegionsCovered"] = covered
-    out["ACMG_RegionsTotal"] = total_regions
+    out[f"{key_prefix}_PctRegionsCovered"] = pct
+    out[f"{key_prefix}_RegionsCovered"] = covered
+    out[f"{key_prefix}_RegionsTotal"] = total_regions
     return out
 
 
@@ -497,10 +531,22 @@ def load_gap_bed_for_agg(path, threshold_tag, sf_genes=None):
     Aggregates per RegionLabel: counts, total bp, and intervals list.
     """
     import pandas as pd, os
+    _empty = pd.DataFrame(columns=["RegionLabel", f"Gaps{threshold_tag}_n", f"Gaps{threshold_tag}_bp", f"Gaps{threshold_tag}_intervals"])
     if not path or not os.path.exists(path):
-        return pd.DataFrame(columns=["RegionLabel", f"Gaps{threshold_tag}_n", f"Gaps{threshold_tag}_bp", f"Gaps{threshold_tag}_intervals"])
+        return _empty
 
-    df = pd.read_csv(path, sep="\t", header=None, comment="#", dtype={0:str})
+    # An EMPTY gaps file is the normal result for a well-covered sample -- no
+    # exon has any base below the threshold. read_csv raises EmptyDataError on
+    # it, and the caller wraps the whole coverage-gaps build in a bare
+    # `except: pass`, so that error used to blank the ENTIRE Coverage gaps tab:
+    # the better a sample's coverage, the less coverage it reported. "No gaps"
+    # is an empty aggregate, not a failure.
+    try:
+        df = pd.read_csv(path, sep="\t", header=None, comment="#", dtype={0:str})
+    except pd.errors.EmptyDataError:
+        return _empty
+    if df.empty:
+        return _empty
     # If only 3 cols, synthesize RegionLabel from the *gap* coords (less ideal). We prefer 4th col from annotated step.
     if df.shape[1] >= 4:
         df.columns = ["Chrom","Start","End","RegionLabel"] + [f"extra{i}" for i in range(df.shape[1]-4)]
@@ -967,13 +1013,33 @@ def get_fr(chrom, pos):
         if str(chrom)==c and s<=pos<=e: return vals
     return ("NA","NA","NA","NA")
 
-# Optional SF gene list
-sf_genes = set()
-if args.sf_genes and os.path.exists(args.sf_genes):
-    with open(args.sf_genes) as f:
-        for l in f:
-            g = l.strip().split()[0]
-            if g: sf_genes.add(g)
+# Gene lists. One loader for both so the ACMG SF list and the extra panel list
+# are read identically. Blank lines are skipped (the previous inline loop did
+# `l.strip().split()[0]`, which raised IndexError on a blank line -- e.g. a
+# trailing empty line in a hand-edited list).
+def load_gene_list(path):
+    out = set()
+    if path and os.path.exists(path):
+        with open(path) as f:
+            for l in f:
+                parts = l.split()
+                if parts:
+                    out.add(parts[0])
+    return out
+
+sf_genes = load_gene_list(args.sf_genes)
+
+# Optional extra clinical panel (HemOnc, Morbid, ...). Empty set = ACMG SF only.
+panel_genes = load_gene_list(args.panel_genes)
+panel_name = (args.panel_name or "Panel").strip()
+if panel_genes and len(panel_name) > 16:
+    sys.exit(f"--panel-name '{panel_name}' is {len(panel_name)} characters; at most 16 "
+             f"fit, because Excel caps sheet names at 31 and the longest tab name is "
+             f"'<name> Genes Coverage'.")
+if args.panel_genes and not panel_genes:
+    # Asked for a panel and got nothing: a wrong path or an empty file. Writing
+    # an ACMG-only report under a panel run would look like a clean result.
+    sys.exit(f"--panel-genes {args.panel_genes}: file missing or contains no genes.")
 
 # -------------------------
 # Parse VCF to dataframe
@@ -1291,7 +1357,17 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
     tmp = parse_picard_insert(args.picard_insert);    ss.update({k:v for k,v in tmp.items() if v is not None})
     # Mosdepth means
     ss.update(parse_mosdepth_summary_regions(args.mosdepth_summary))
-    ss.update(acmg_pct_regions_covered(args.acmg_thresholds))
+    # Region coverage scoped per gene set. On a merged ACMG SF + panel BED an
+    # unscoped figure would mix the two, so ACMG_* is always restricted to the SF
+    # list (with no list it falls back to every region, the old behaviour), and
+    # the extra panel gets its own <name>_* keys.
+    ss.update(acmg_pct_regions_covered(args.acmg_thresholds,
+                                       gene_set=sf_genes or None,
+                                       key_prefix="ACMG"))
+    if panel_genes:
+        ss.update(acmg_pct_regions_covered(args.acmg_thresholds,
+                                           gene_set=panel_genes,
+                                           key_prefix=panel_name.replace(" ", "_")))
     # Contamination & sex
     ss.update(parse_verifybamid(args.verifybamid))
     ss.update(parse_sexcheck(args.sexcheck))
@@ -1314,80 +1390,20 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
 
     pd.DataFrame([ss]).to_excel(xw, index=False, sheet_name="Sample Summary")
 
-    # 2) ACMG SF reportable sheet — ClinVar (exclude confidently-benign),
-    #    gnomAD AF < --report-max-af, VAF >= --report-min-vaf, and (optionally)
-    #    the SF gene list. Same criteria and same sheet name as the HemOnc and
-    #    Morbid branches, so "reportable" means one thing on every germline
-    #    branch.
+    # 2-4) Per-gene-set tabs: Reportable, Coverage gaps, Genes Coverage.
     #
-    #    This sheet was called "ACMG SF (P-LP)" until the criteria changed. It
-    #    is no longer a P/LP sheet -- it carries VUS, conflicting, unannotated
-    #    and low-star benign variants too -- so the name moved with the
-    #    semantics. Consumers of the name that moved with it:
-    #    scripts/python-skeleton/{excel_reader,config,test_generation}.py.
-    
-    acmg = df.copy()
-    acmg["ClinVar_URL"] = acmg.apply(clinvar_url_from_row, axis=1)
-
+    # One function, called once for ACMG SF and once more for the run's extra
+    # panel (--panel-genes / --panel-name). This is what lets a single pipeline
+    # replace the Germline, HemOnc and Morbid branches: the panel is an input,
+    # and the tabs follow from it. Every gene set gets identical criteria, so
+    # "reportable" means the same thing on every tab of every panel.
+    #
+    # The ACMG SF tab names are unchanged -- excel_reader.py and the HTML report
+    # read them by name.
     def make_hyperlink(u):
         return f'=HYPERLINK("{u}","{u}")' if u else ""
 
-    acmg["ClinVar_Link"] = acmg["ClinVar_URL"].map(make_hyperlink)
-
-    # ---- ClinVar: exclusion, not inclusion -------------------------------
-    # Inside a curated gene panel we report everything EXCEPT what ClinVar has
-    # confidently called benign -- Benign / Likely_benign carrying >= 2 review
-    # stars. Retained: pathogenic, likely pathogenic, conflicting, VUS, benign
-    # with 0-1 stars, and variants with no ClinVar entry at all.
-    #
-    # This replaces a substring test, `ClinVar.str.contains("pathogenic")`,
-    # which also matched "Conflicting_classifications_of_pathogenicity". With
-    # no frequency or VAF gate behind it, that put 12 of 14 rows on the HG003
-    # ACMG SF sheet as 0-star conflicting variants at gnomAD 2.5%-98.4%, one of
-    # them at AF 0.9835 with VAF 1.000.
-    #
-    # The star gate qualifies the benign exclusion ONLY. Testing stars alone
-    # would delete high-confidence pathogenic calls. Missing or unparseable
-    # star values count as 0, so an unrated benign entry is kept rather than
-    # silently dropped.
-    if "ClinVar" in acmg.columns:
-        _benign = acmg["ClinVar"].map(is_benign_clinvar)
-        _stars = (pd.to_numeric(acmg["ClinVar_Stars"], errors="coerce").fillna(0)
-                  if "ClinVar_Stars" in acmg.columns else 0)
-        acmg = acmg[~(_benign & (_stars >= 2))]
-
-    # ---- VAF floor and population-frequency gate -------------------------
-    # Both gates apply to EVERY variant, Pathogenic/Likely_pathogenic included.
-    # A pathogenic call below the VAF floor is still a call we cannot stand
-    # behind at that allele fraction, and the gnomAD gate is deliberately
-    # absolute too -- which does mean it can drop a pathogenic founder variant,
-    # the BA1/BS1 case. That is the one place either gate removes something a
-    # reviewer might want. There is no P/LP exemption anywhere in this block;
-    # do not add one without also changing both --report-* help strings.
-    #
-    # Kept identical to the HemOnc and Morbid branches (1% gnomAD, 0.20 VAF) so
-    # the reportable sheet means the same thing on every germline branch.
-    # Both are ANDed, so application order does not affect the result.
-    if args.report_min_vaf > 0:
-        # Use the VAF column, which the multiallelic reconciliation pass already
-        # computed against site-level depth (AD_Ref + every ALT's AD).
-        # Recomputing AD_Alt/(AD_Ref+AD_Alt) here would reproduce the bug that
-        # pass exists to fix: after `norm -m -any` those are the SPLIT depths,
-        # so at a 1/2 site the sibling allele is missing from the denominator
-        # and the ratio is inflated.
-        _vaf = pd.to_numeric(acmg.get("VAF"), errors="coerce")
-        # NaN VAF (missing AD) is kept: absence of evidence is not evidence to
-        # drop a variant from a clinical sheet.
-        acmg = acmg[~(_vaf < args.report_min_vaf)]
-
-    if args.report_max_af < 1:
-        _af = pd.to_numeric(acmg.get("gnomAD_AF"), errors="coerce")
-        # Absent from gnomAD (NaN) means rare, so it is kept.
-        acmg = acmg[~(_af >= args.report_max_af)]
-
-    if sf_genes:
-        acmg = acmg[acmg["Gene"].isin(sf_genes)]
-    acmg_cols = [
+    variant_cols = [
         "Gene","Variant","HGVSc","HGVSp","MANE_ID","Zygosity","GT","AD_Ref","AD_Alt","DP","GQ","QUAL",
         # VAF decides membership of this sheet (--report-min-vaf), so it has to
         # be visible: a reviewer cannot otherwise see why a variant is here or
@@ -1401,8 +1417,149 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         # Raw-alignment strand bias: advisory, never a filter. See strand_bias.py.
         "ALT_FWD","ALT_REV","StrandBias_P","StrandBias","QC_Flags"
     ]
-    with_hgnc(acmg[acmg_cols]).to_excel(xw, index=False, sheet_name="ACMG SF (Reportable)")
-    _reportable = acmg          # kept for the Prioritised sheet below
+
+    # Empty-frame template for the gaps tab. Deliberately WITHOUT HGNC_ID:
+    # with_hgnc() adds it on write, and declaring it here as well is what made
+    # the HemOnc version crash when coverage computation failed.
+    empty_gaps_cols = [
+        "Gene","MANE_ID","Exon","RegionLabel","Chrom","ExonStart","ExonEnd","ExonLen",
+        "Pct>=20x","Pct>=30x",
+        "Gaps<20x_n","Gaps<20x_bp","Gaps<20x_intervals",
+        "Gaps<30x_n","Gaps<30x_bp","Gaps<30x_intervals"
+    ]
+
+    # (label, reportable frame) per gene set -- read by the reportable VCF and
+    # the Prioritised tab, so both cover every panel in the run.
+    reportable_sets = []
+
+    def write_gene_set_sheets(label, gene_set, variants_sheet, gaps_sheet, genes_cov_sheet):
+        """Write the three tabs for one gene set and record its reportable rows.
+
+        An empty `gene_set` means no gene filter: the tabs are scoped by the
+        capture BED alone (the pre-panel behaviour, kept for runs without
+        --sf-genes). With a merged ACMG SF + panel BED a set must be given, or
+        each tab would carry both panels' genes.
+        """
+        # ---- reportable tab ----
+        variants = df.copy()
+        variants["ClinVar_URL"] = variants.apply(clinvar_url_from_row, axis=1)
+        variants["ClinVar_Link"] = variants["ClinVar_URL"].map(make_hyperlink)
+
+        # ---- ClinVar: exclusion, not inclusion -------------------------------
+        # Inside a curated gene panel we report everything EXCEPT what ClinVar has
+        # confidently called benign -- Benign / Likely_benign carrying >= 2 review
+        # stars. Retained: pathogenic, likely pathogenic, conflicting, VUS, benign
+        # with 0-1 stars, and variants with no ClinVar entry at all.
+        #
+        # This replaces a substring test, `ClinVar.str.contains("pathogenic")`,
+        # which also matched "Conflicting_classifications_of_pathogenicity". With
+        # no frequency or VAF gate behind it, that put 12 of 14 rows on the HG003
+        # ACMG SF sheet as 0-star conflicting variants at gnomAD 2.5%-98.4%, one of
+        # them at AF 0.9835 with VAF 1.000.
+        #
+        # The star gate qualifies the benign exclusion ONLY. Testing stars alone
+        # would delete high-confidence pathogenic calls. Missing or unparseable
+        # star values count as 0, so an unrated benign entry is kept rather than
+        # silently dropped.
+        if "ClinVar" in variants.columns:
+            _benign = variants["ClinVar"].map(is_benign_clinvar)
+            _stars = (pd.to_numeric(variants["ClinVar_Stars"], errors="coerce").fillna(0)
+                      if "ClinVar_Stars" in variants.columns else 0)
+            variants = variants[~(_benign & (_stars >= 2))]
+
+        # ---- VAF floor and population-frequency gate -------------------------
+        # Both gates apply to EVERY variant, Pathogenic/Likely_pathogenic included.
+        # A pathogenic call below the VAF floor is still a call we cannot stand
+        # behind at that allele fraction, and the gnomAD gate is deliberately
+        # absolute too -- which does mean it can drop a pathogenic founder variant,
+        # the BA1/BS1 case. That is the one place either gate removes something a
+        # reviewer might want. There is no P/LP exemption anywhere in this block;
+        # do not add one without also changing both --report-* help strings.
+        #
+        # Kept identical to the HemOnc and Morbid branches (1% gnomAD, 0.20 VAF) so
+        # the reportable sheet means the same thing on every germline branch.
+        # Both are ANDed, so application order does not affect the result.
+        if args.report_min_vaf > 0:
+            # Use the VAF column, which the multiallelic reconciliation pass
+            # already computed against site-level depth (AD_Ref + every ALT's
+            # AD). Recomputing AD_Alt/(AD_Ref+AD_Alt) here would reproduce the
+            # bug that pass exists to fix: after `norm -m -any` those are the
+            # SPLIT depths, so at a 1/2 site the sibling allele is missing from
+            # the denominator and the ratio is inflated.
+            _vaf = pd.to_numeric(variants.get("VAF"), errors="coerce")
+            # NaN VAF (missing AD) is kept: absence of evidence is not evidence
+            # to drop a variant from a clinical sheet.
+            variants = variants[~(_vaf < args.report_min_vaf)]
+
+        if args.report_max_af < 1:
+            _af = pd.to_numeric(variants.get("gnomAD_AF"), errors="coerce")
+            # Absent from gnomAD (NaN) means rare, so it is kept.
+            variants = variants[~(_af >= args.report_max_af)]
+
+        if gene_set:
+            variants = variants[variants["Gene"].isin(gene_set)]
+        with_hgnc(variants[variant_cols]).to_excel(xw, index=False, sheet_name=variants_sheet)
+        reportable_sets.append((label, variants))
+
+        # ---- coverage gaps tab ----
+        combined = pd.DataFrame(columns=empty_gaps_cols)
+        try:
+            th_exon = read_acmg_thresholds(args.acmg_thresholds, sf_genes=gene_set)
+            g20_agg = load_gap_bed_for_agg(args.gaps20, "<20x", sf_genes=gene_set)
+            g30_agg = load_gap_bed_for_agg(args.gaps30, "<30x", sf_genes=gene_set)
+
+            combined = (th_exon
+                        .merge(g20_agg, on="RegionLabel", how="left")
+                        .merge(g30_agg, on="RegionLabel", how="left"))
+
+            for c in ["Gaps<20x_n","Gaps<20x_bp","Gaps<20x_intervals",
+                      "Gaps<30x_n","Gaps<30x_bp","Gaps<30x_intervals"]:
+                if c not in combined.columns:
+                    combined[c] = pd.NA
+
+            combined = (combined[
+                ["Gene","MANE_ID","Exon","Chrom","ExonStart","ExonEnd","ExonLen",
+                 "Pct>=20x","Pct>=30x",
+                 "Gaps<20x_n","Gaps<20x_bp","Gaps<20x_intervals",
+                 "Gaps<30x_n","Gaps<30x_bp","Gaps<30x_intervals"]]
+                .sort_values(["Chrom","ExonStart","ExonEnd"])
+            )
+        except Exception:
+            pass
+
+        with_hgnc(combined).to_excel(xw, index=False, sheet_name=gaps_sheet)
+
+        # ---- per-gene rollup tab ----
+        try:
+            genes_cov = build_genes_coverage(combined, sf_genes=gene_set or None)
+        except Exception:
+            genes_cov = pd.DataFrame(columns=["Gene","MANE_ID","Pct20"])
+
+        # Every gene of the set appears, including genes with no coverage data,
+        # with Pct20 left NaN ("unmeasured", not "0%"), so the HTML grid shows
+        # NA instead of silently dropping them. (From the HemOnc/Morbid branches.)
+        if gene_set:
+            all_genes = pd.DataFrame({"Gene": sorted(gene_set)})
+            genes_cov = (all_genes.merge(genes_cov, on="Gene", how="left")
+                                  .fillna({"MANE_ID": "NA"}))
+
+        with_hgnc(genes_cov).to_excel(xw, index=False, sheet_name=genes_cov_sheet)
+
+    write_gene_set_sheets(
+        label="ACMG SF",
+        gene_set=sf_genes,
+        variants_sheet="ACMG SF (Reportable)",
+        gaps_sheet="Coverage gaps",
+        genes_cov_sheet="ACMG SF Genes Coverage",
+    )
+    if panel_genes:
+        write_gene_set_sheets(
+            label=panel_name,
+            gene_set=panel_genes,
+            variants_sheet=f"{panel_name} (Reportable)",
+            gaps_sheet=f"{panel_name} Coverage gaps",
+            genes_cov_sheet=f"{panel_name} Genes Coverage",
+        )
 
     # ---- reportable VCF for variant interpretation -----------------------
     # The interpretation and classification step needs the reportable variants
@@ -1420,14 +1577,21 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
     # tab-delimited targets file matches on position and ignores the REF/ALT
     # columns, verified against bcftools 1.20, so it would emit the dropped
     # sibling alongside the kept allele.
+    #
+    # With an extra panel the VCF is the UNION of every reportable tab: a gene
+    # on both lists contributes its variant once.
     if args.reportable_vcf:
         # Column names are Chrom/Pos/Ref/Alt -- the title-case keys built into
         # `rec` above, NOT the upper-case CHROM/POS/REF/ALT used by the
         # strand_bias.py TSV elsewhere in this file.
-        _keys = set(zip(_reportable["Chrom"].astype(str),
-                        _reportable["Pos"].astype(int),
-                        _reportable["Ref"].astype(str),
-                        _reportable["Alt"].astype(str)))
+        _keys = set()
+        _n_rows = 0
+        for _label, _rs in reportable_sets:
+            _n_rows += len(_rs)
+            _keys |= set(zip(_rs["Chrom"].astype(str),
+                             _rs["Pos"].astype(int),
+                             _rs["Ref"].astype(str),
+                             _rs["Alt"].astype(str)))
         # Second pass: the reader opened at the top is exhausted by the record
         # loop. Reopening is cheap -- this VCF is already panel- and
         # DP/QUAL-filtered (hundreds of records, not millions).
@@ -1447,51 +1611,8 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         if _written != len(_keys):
             sys.exit(f"--reportable-vcf: wrote {_written} records for "
                      f"{len(_keys)} reportable variants "
-                     f"({len(_reportable)} sheet rows). Refusing to emit an "
-                     f"incomplete VCF.")
-
-    # 3) Coverage gaps in ACMG SF genes (or all genes if no list)
-    combined_df = pd.DataFrame(columns=[
-        "Gene","MANE_ID","Exon","RegionLabel","Chrom","ExonStart","ExonEnd","ExonLen",
-        "Pct>=20x","Pct>=30x",
-        "Gaps<20x_n","Gaps<20x_bp","Gaps<20x_intervals",
-        "Gaps<30x_n","Gaps<30x_bp","Gaps<30x_intervals"
-    ])
-
-    try:
-        th_exon = read_acmg_thresholds(args.acmg_thresholds, sf_genes=sf_genes)  # RegionLabel = chrom:start-end if no names
-        g20_agg = load_gap_bed_for_agg(args.gaps20, "<20x", sf_genes=sf_genes)
-        g30_agg = load_gap_bed_for_agg(args.gaps30, "<30x", sf_genes=sf_genes)
-
-        combined_df = (th_exon
-                       .merge(g20_agg, on="RegionLabel", how="left")
-                       .merge(g30_agg, on="RegionLabel", how="left"))
-
-        # ensure all expected columns exist
-        for c in ["Gaps<20x_n","Gaps<20x_bp","Gaps<20x_intervals","Gaps<30x_n","Gaps<30x_bp","Gaps<30x_intervals"]:
-            if c not in combined_df.columns: combined_df[c] = pd.NA
-
-        combined_df = (combined_df[
-            ["Gene","MANE_ID","Exon","Chrom","ExonStart","ExonEnd","ExonLen",
-             "Pct>=20x","Pct>=30x",
-             "Gaps<20x_n","Gaps<20x_bp","Gaps<20x_intervals",
-             "Gaps<30x_n","Gaps<30x_bp","Gaps<30x_intervals"]]
-            .sort_values(["Chrom","ExonStart","ExonEnd"])
-        )
-    except Exception:
-        pass
-
-    with_hgnc(combined_df).to_excel(xw, index=False, sheet_name="Coverage gaps")
-
-    # 4) Build from the thresholds-per-exon table if you have it
-    try:
-        # If you still have `th_exon` in scope (output of read_acmg_thresholds), this is best:
-        genes_cov = build_genes_coverage(combined_df, sf_genes=sf_genes if len(sf_genes)>0 else None)
-    except Exception:
-        # Otherwise fall back to the combined_df you already created for Coverage gaps
-        genes_cov = build_genes_coverage(combined_df, sf_genes=sf_genes if len(sf_genes)>0 else None)
-
-    with_hgnc(genes_cov).to_excel(xw, index=False, sheet_name="ACMG SF Genes Coverage")
+                     f"({_n_rows} rows across {len(reportable_sets)} reportable tabs). "
+                     f"Refusing to emit an incomplete VCF.")
 
     # 5) PASS variant table
     pass_cols = [
@@ -1526,47 +1647,52 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
         #                     would silently lose most reported variants.
         #   OFF_PANEL         Exomiser hits outside the ACMG SF genes, scoring
         #                     at least --prioritised-min-score.
-        # What counts as "on panel". Prefer an explicit list: --panel-genes,
-        # else --sf-genes if one was supplied. Failing both, fall back to the
-        # genes present in this report -- the BED this pipeline filters on IS
-        # the ACMG SF region set, so those genes are the panel, though a panel
-        # gene with no calls in this sample will be missing from the fallback.
+        # What counts as "on panel": every gene set in the run -- ACMG SF plus
+        # the extra panel if there is one. Failing both lists, fall back to the
+        # genes present in this report (the BED is the panel, though a panel
+        # gene with no calls in this sample will be missing from the fallback).
         # Exomiser sees the unfiltered consensus, so anything it names that is
         # absent from the panel fell outside those regions.
-        _panel_label = "ACMG SF"
-        _panel_genes = set()
-        if args.panel_genes and os.path.exists(args.panel_genes):
-            with open(args.panel_genes) as _f:
-                _panel_genes = {l.split()[0] for l in _f if l.strip()}
-        _panel_genes = _panel_genes or sf_genes \
-                       or (set(df["Gene"].dropna().astype(str)) - {"", "NA"})
+        _gene_panels = {}                       # gene -> "ACMG SF+Morbid" etc.
+        for _label, _gs in (("ACMG SF", sf_genes), (panel_name, panel_genes)):
+            for _g in _gs:
+                _gene_panels[_g] = (_gene_panels[_g] + "+" + _label
+                                    if _g in _gene_panels else _label)
+        if not _gene_panels:
+            _gene_panels = {g: "ACMG SF" for g in
+                            set(df["Gene"].dropna().astype(str)) - {"", "NA"}}
 
         _exo_by_variant = {str(r["Variant"]): r for _, r in exomiser_view(_exo).iterrows()}
         _sb_by_variant  = {str(r["Variant"]): r for _, r in _view.iterrows()}
 
-        _rows, _seen = [], set()
-        for _, r in _reportable.iterrows():
-            _key = str(r.get("Variant"))
-            if _key in _seen:
-                continue
-            _seen.add(_key)
-            _e = _exo_by_variant.get(_key)
-            _rows.append({
-                "Scope": "PANEL_REPORTABLE", "Panel": _panel_label,
-                "Gene": r.get("Gene"), "Variant": r.get("Variant"),
-                "HGVSc": r.get("HGVSc"), "HGVSp": r.get("HGVSp"),
-                "MANE_Select": r.get("MANE_ID"),
-                "Consequence": r.get("Consequence"), "Zygosity": r.get("Zygosity"),
-                "VAF": r.get("VAF"),
-                "ClinVar": r.get("ClinVar"), "ClinVar_Stars": r.get("ClinVar_Stars"),
-                "gnomAD_AF": r.get("gnomAD_AF"),
-                "ALT_FWD": r.get("ALT_FWD"), "ALT_REV": r.get("ALT_REV"),
-                "StrandBias_P": r.get("StrandBias_P"), "StrandBias": r.get("StrandBias"),
-                "MOI": _e.get("MOI") if _e is not None else None,
-                "Exo_Rank": _e.get("Rank") if _e is not None else None,
-                "Exo_Score": _e.get("Combined_Score") if _e is not None else None,
-                "Exo_Disease": _e.get("Exomiser_Disease") if _e is not None else None,
-            })
+        # Every reportable tab feeds the sheet. A variant in a gene on BOTH
+        # lists is listed once, with Panel "ACMG SF+<name>".
+        _rows, _seen = [], {}
+        for _label, _rs in reportable_sets:
+            for _, r in _rs.iterrows():
+                _key = str(r.get("Variant"))
+                if _key in _seen:
+                    if _label not in _seen[_key]["Panel"].split("+"):
+                        _seen[_key]["Panel"] += "+" + _label
+                    continue
+                _e = _exo_by_variant.get(_key)
+                _seen[_key] = {
+                    "Scope": "PANEL_REPORTABLE", "Panel": _label,
+                    "Gene": r.get("Gene"), "Variant": r.get("Variant"),
+                    "HGVSc": r.get("HGVSc"), "HGVSp": r.get("HGVSp"),
+                    "MANE_Select": r.get("MANE_ID"),
+                    "Consequence": r.get("Consequence"), "Zygosity": r.get("Zygosity"),
+                    "VAF": r.get("VAF"),
+                    "ClinVar": r.get("ClinVar"), "ClinVar_Stars": r.get("ClinVar_Stars"),
+                    "gnomAD_AF": r.get("gnomAD_AF"),
+                    "ALT_FWD": r.get("ALT_FWD"), "ALT_REV": r.get("ALT_REV"),
+                    "StrandBias_P": r.get("StrandBias_P"), "StrandBias": r.get("StrandBias"),
+                    "MOI": _e.get("MOI") if _e is not None else None,
+                    "Exo_Rank": _e.get("Rank") if _e is not None else None,
+                    "Exo_Score": _e.get("Combined_Score") if _e is not None else None,
+                    "Exo_Disease": _e.get("Exomiser_Disease") if _e is not None else None,
+                }
+                _rows.append(_seen[_key])
 
         _ev = exomiser_view(_exo)
         _comb = pd.to_numeric(_ev["Combined_Score"], errors="coerce")
@@ -1582,10 +1708,10 @@ with pd.ExcelWriter(args.xlsx_out) as xw:
             # An Exomiser hit in a panel gene that did not qualify for the
             # reportable sheet is PANEL_VUS, not OFF_PANEL -- the gene is on
             # panel, only the variant fell short of the reportable criteria.
-            _on_panel = str(_e.get("Gene")) in _panel_genes
+            _on_panel = str(_e.get("Gene")) in _gene_panels
             _rows.append({
                 "Scope": "PANEL_VUS" if _on_panel else "OFF_PANEL",
-                "Panel": _panel_label if _on_panel else "",
+                "Panel": _gene_panels.get(str(_e.get("Gene")), ""),
                 "Gene": _e.get("Gene"), "Variant": _e.get("Variant"),
                 "HGVSc": _c, "HGVSp": _pr,
                 "MANE_Select": to_refseq(_tx, _e.get("Gene"), _mane),

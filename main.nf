@@ -35,7 +35,9 @@ include { MUTECT2_RESCUE } \
 // Default parameters
 params.input                  = params.input ?: params.samplesheet
 params.outdir                 = params.outdir ?: params.output
-params.bed                    = params.bed ?: "${workflow.projectDir}/data/ACMG_SF_MANE_exons_50bp.bed"
+// params.bed, sf_genes, panel_genes and panel_name are resolved from
+// params.panel in nextflow.config -- not here, because the includes above
+// run first and a default set at this point never took effect.
 //params.run_variant_calling    = params.run_variant_calling instanceof Boolean ? params.run_variant_calling : true
 params.create_consensus       = params.create_consensus instanceof Boolean ? params.create_consensus : true
 params.run_db_qc              = params.run_db_qc instanceof Boolean ? params.run_db_qc : true
@@ -77,6 +79,22 @@ if (!params.input) {
          --input_bam <samplesheet.csv>  start from aligned BAMs
 
        --samplesheet is accepted as an alias for --input.
+    """.stripIndent()
+}
+
+// Unknown panel: nextflow.config leaves params.bed unresolved, so stop here with
+// the valid choices rather than at "BED file not found: null". nf-schema's enum
+// catches this in the launch form; this catches the command line and
+// -params-file, which may bypass it (validate_params is false in the config).
+def KNOWN_PANELS = ["acmg_sf", "hemonc", "morbid"]
+if (!(params.panel in KNOWN_PANELS)) {
+    error """
+    ❌ Unknown --panel '${params.panel}'.
+
+       Valid panels: ${KNOWN_PANELS.join(', ')}
+         acmg_sf  ACMG SF genes only
+         hemonc   ACMG SF + HemOnc genes (extra 'HemOnc' tabs)
+         morbid   ACMG SF + Morbid genes (extra 'Morbid' tabs)
     """.stripIndent()
 }
 
