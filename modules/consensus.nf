@@ -237,12 +237,17 @@ process FilterConsensusVCF {
   
   input:
     tuple val(sample), path(consensus_vcf), path(consensus_tbi)
-  
+    path resolver
+
   output:
-    tuple val(sample), path("${sample}.consensus.filtered.vcf.gz")
-  
+    tuple val(sample), path("${sample}.consensus.filtered.vcf.gz"), emit: vcf
+    tuple val(sample), path("${sample}.consensus.dropped.tsv"),     emit: dropped
+
   script:
   """
+  set -euo pipefail
+
+
   # CALLERS is written as DV, HC or DV_HC -- deliberately underscore, not
   # "DV,HC". bcftools treats a comma inside a string INFO value as a value
   # separator and turns == into OR, so 'CALLERS="DV,HC"' matched EVERY record
@@ -250,13 +255,21 @@ process FilterConsensusVCF {
   # the two single-caller tiers unreachable, silently reducing the whole filter
   # to DP>=10 && GQ>=10. Note Number=1 alone does not fix this -- the comma must
   # go from the value.
+  #
+  # The tier filter runs first so a call that fails its tier never competes
+  # in the conflict step. resolve_consensus_conflicts.awk then drops ALT="*"
+  # rows, non-carrier (0/0) rows, and resolves positions where DV and HC
+  # described one event differently (DV_HC > DV > HC); every dropped record
+  # is listed with its reason in ${sample}.consensus.dropped.tsv. After it,
+  # same-position rows in this file are real multiallelic (1/2) sites only.
   bcftools view \
     -i '((INFO/CALLERS="DV_HC") && FORMAT/DP>=10 && FORMAT/GQ>=10) || \
         ((INFO/CALLERS="HC") && QUAL>=30 && FORMAT/DP>=10 && FORMAT/GQ>=20) || \
         ((INFO/CALLERS="DV") && QUAL>=10 && FORMAT/DP>=10 && FORMAT/GQ>=20)' \
-    ${consensus_vcf} \
-    -Oz -o ${sample}.consensus.filtered.vcf.gz
-  
+    -Ov ${consensus_vcf} \
+  | awk -v droplog=${sample}.consensus.dropped.tsv -f ${resolver} \
+  | bcftools view -Oz -o ${sample}.consensus.filtered.vcf.gz -
+
   bcftools index -t ${sample}.consensus.filtered.vcf.gz
   """
 }
@@ -321,11 +334,12 @@ workflow CONSENSUS_CALLING {
     // Build consensus
     BuildConsensusVCF(consensus_input_ch)
     
-    // Filter consensus
-    FilterConsensusVCF(BuildConsensusVCF.out)
-  
+    // Filter consensus, then drop */0-0 rows and resolve DV-vs-HC conflicts
+    resolver_ch = Channel.value(file("${projectDir}/scripts/resolve_consensus_conflicts.awk", checkIfExists: true))
+    FilterConsensusVCF(BuildConsensusVCF.out, resolver_ch)
+
   emit:
-    consensus_vcf = FilterConsensusVCF.out
+    consensus_vcf = FilterConsensusVCF.out.vcf
     // Unfiltered consensus, for Exomiser. The tiered DP/GQ/QUAL filter that
     // produces consensus_vcf exists to make the reporting sheet trustworthy;
     // Exomiser applies its own frequency and pathogenicity filters and ranks
